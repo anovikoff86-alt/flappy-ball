@@ -1,0 +1,706 @@
+<!DOCTYPE html>
+<!-- saved from url=(0012)about:srcdoc -->
+<html lang="ru"><head><meta http-equiv="Content-Type" content="text/html; charset=UTF-8">
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/html-to-image/1.11.13/html-to-image.min.js" integrity="sha512-iZ2ORl595Wx6miw+GuadDet4WQbdSWS3JLMoNfY8cRGoEFy6oT3G9IbcrBeL6AfkgpA51ETt/faX6yLV+/gFJg==" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
+    <script>
+      (function() {
+        const originalConsole = window.console;
+        window.console = {
+          log: (...args) => {
+            originalConsole.log(...args);
+            window.parent.postMessage({ type: 'console', message: args.join(' ') }, '*');
+          },
+          error: (...args) => {
+            originalConsole.error(...args);
+            window.parent.postMessage({ type: 'console', message: 'Error: ' + args.join(' ') }, '*');
+          },
+          warn: (...args) => {
+            originalConsole.warn(...args);
+            window.parent.postMessage({ type: 'console', message: 'Warning: ' + args.join(' ') }, '*');
+          }
+        };
+
+        let requestId = 0;
+        let callbacksMap = new Map();
+        let streamControllers = new Map();
+        
+        window.claude = {
+          complete: (prompt) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'claudeComplete', id, prompt }, '*');
+            });
+          }
+        };
+
+        window.storage = {
+          get: (key, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageGet', id, key, shared }, '*');
+            });
+          },
+          set: (key, value, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageSet', id, key, value, shared }, '*');
+            });
+          },
+          delete: (key, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageDelete', id, key, shared }, '*');
+            });
+          },
+          list: (prefix, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageList', id, prefix, shared }, '*');
+            });
+          }
+        };
+
+        let pendingBlobs = new Map();
+        URL.createObjectURL = (blob) => {
+          // Store the blob and create an ID and URL for it
+          const blobId = `blob-${Date.now()}-${Math.random()}`;
+          pendingBlobs.set(blobId, blob);
+          return `blob-request://${blobId}`;
+        };
+
+        URL.revokeObjectURL = (url) => {
+          // Remove the blob from our store
+          const blobId = url.replace("blob-request://", "");
+          pendingBlobs.delete(blobId);
+        };
+
+        const getBlobFromURL = (url) => {
+          const blobId = url.replace("blob-request://", "");
+          return pendingBlobs.get(blobId);
+        };
+
+        // Override global fetch with streaming support
+        window.fetch = (url, init = {}) => {
+          return new Promise((resolve, reject) => {
+            const id = requestId++;
+            const channelId = `fetch-${id}-${Date.now()}`;
+            
+            callbacksMap.set(id, { 
+              resolve: (response) => {
+                // Create a ReadableStream for the response body
+                const stream = new ReadableStream({
+                  start(controller) {
+                    streamControllers.set(channelId, controller);
+                  },
+                  cancel() {
+                    streamControllers.delete(channelId);
+                  }
+                });
+                
+                // Create and return the Response with the stream
+                resolve(new Response(stream, {
+                  status: response.status,
+                  statusText: response.statusText,
+                  headers: response.headers
+                }));
+              },
+              reject,
+              channelId
+            });
+            
+            window.parent.postMessage({
+              type: 'proxyFetch',
+              id,
+              url,
+              init,
+              channelId
+            }, '*');
+          });
+        };
+
+        window.addEventListener('message', async (event) => {
+          if (event.data.type === 'takeScreenshot') {
+            const rootElement = document.getElementById('artifacts-component-root-html');
+            if (!rootElement) {
+              window.parent.postMessage({
+                type: 'screenshotError',
+                error: new Error('Root element not found'),
+              }, '*');
+            }
+            const screenshot = await htmlToImage.toPng(rootElement, {
+              imagePlaceholder:
+                "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAAXNSR0IArs4c6QAAAA1JREFUGFdjePDgwX8ACOQDoNsk0PMAAAAASUVORK5CYII=",
+            });
+            window.parent.postMessage({
+              type: 'screenshotData',
+              data: screenshot,
+            }, '*');
+          } else if (event.data.type === 'claudeComplete') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.completion);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'proxyFetchResponse') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+              callbacksMap.delete(event.data.id);
+            } else {
+              // Initial response with headers, status, etc.
+              callback.resolve({
+                status: event.data.status,
+                statusText: event.data.statusText,
+                headers: event.data.headers
+              });
+              // Don't delete the callback yet if streaming
+              if (!event.data.body) {
+                callbacksMap.delete(event.data.id);
+              }
+            }
+          } else if (event.data.type === 'proxyFetchStream') {
+            // Handle streaming data chunks
+            const controller = streamControllers.get(event.data.channelId);
+            if (controller) {
+              if (event.data.error) {
+                controller.error(new Error(event.data.error));
+                streamControllers.delete(event.data.channelId);
+              } else if (event.data.done) {
+                controller.close();
+                streamControllers.delete(event.data.channelId);
+                // Clean up the callback
+                const callback = Array.from(callbacksMap.entries()).find(
+                  ([_, value]) => value.channelId === event.data.channelId
+                );
+                if (callback) {
+                  callbacksMap.delete(callback[0]);
+                }
+              } else if (event.data.chunk) {
+                controller.enqueue(new Uint8Array(event.data.chunk));
+              }
+            }
+          } else if (event.data.type === 'storageGet') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageSet') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageDelete') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageList') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          }
+        });
+
+        window.addEventListener('click', (event) => {
+          const isEl = event.target instanceof HTMLElement;
+          if (!isEl) return;
+    
+          // find ancestor links
+          const linkEl = event.target.closest("a");
+          if (!linkEl || !linkEl.href) return;
+    
+          event.preventDefault();
+          event.stopImmediatePropagation();
+    
+          if (linkEl.href.startsWith("blob-request:")) {
+            const blob = getBlobFromURL(linkEl.href);
+            if (!blob) return;
+            void blob.arrayBuffer().then((data) => {
+              window.parent.postMessage({
+                type: "downloadFile",
+                filename: linkEl.download,
+                data,
+                mimeType: blob.type || "application/octet-stream",
+              });
+            });
+          } else if (linkEl.href.startsWith("data:")) {
+            const [header, base64Data] = linkEl.href.split(",");
+            const mimeMatch = header.match(/data:([^;]+)/);
+            const mimeType = mimeMatch ? mimeMatch[1] : "application/octet-stream";
+            const binaryString = atob(base64Data);
+            const data = Uint8Array.from(binaryString, (c) =>
+              c.charCodeAt(0),
+            ).buffer;
+            window.parent.postMessage({
+              type: "downloadFile",
+              filename: linkEl.download,
+              data,
+              mimeType,
+            });
+          } else {
+            let linkUrl;
+            try {
+              linkUrl = new URL(linkEl.href);
+            } catch (error) {
+              return;
+            }
+    
+            if (linkUrl.hostname === window.location.hostname) return;
+      
+            window.parent.postMessage({
+              type: 'openExternal',
+              href: linkEl.href,
+            }, '*');
+          }
+      });
+
+        const originalOpen = window.open;
+        window.open = function (url) {
+          window.parent.postMessage({
+            type: "openExternal",
+            href: url,
+          }, "*");
+        };
+
+        window.addEventListener('error', (event) => {
+          window.parent.postMessage({ type: 'console', message: 'Uncaught Error: ' + event.message }, '*');
+        });
+      })();
+    </script>
+  
+
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no, maximum-scale=1.0">
+<title>Flappy Ball</title>
+<script src="https://yandex.ru/games/sdk/v2"></script>
+<style>
+* {
+  margin: 0;
+  padding: 0;
+  box-sizing: border-box;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+
+html, body {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: #000;
+  touch-action: none;
+}
+
+#game {
+  display: block;
+  background: linear-gradient(180deg, #1a1a2e 0%, #0f0f1e 100%);
+}
+
+.ui {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  font-family: Arial, sans-serif;
+  color: white;
+}
+
+.menu {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  height: 100%;
+  background: rgba(0,0,0,0.8);
+  pointer-events: auto;
+}
+
+.menu h1 {
+  font-size: 48px;
+  margin-bottom: 20px;
+  text-shadow: 0 0 20px #00ff88;
+}
+
+.menu button {
+  padding: 15px 40px;
+  font-size: 24px;
+  background: #00ff88;
+  border: none;
+  border-radius: 10px;
+  cursor: pointer;
+  margin: 10px;
+  transition: all 0.3s;
+}
+
+.menu button:hover {
+  background: #00cc66;
+  transform: scale(1.05);
+}
+
+.level-info {
+  position: absolute;
+  top: 20px;
+  left: 50%;
+  transform: translateX(-50%);
+  text-align: center;
+  font-size: 20px;
+  text-shadow: 0 2px 4px rgba(0,0,0,0.5);
+}
+
+.progress {
+  position: absolute;
+  top: 60px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 80%;
+  max-width: 400px;
+  height: 10px;
+  background: rgba(255,255,255,0.2);
+  border-radius: 5px;
+  overflow: hidden;
+}
+
+.progress-bar {
+  height: 100%;
+  background: #00ff88;
+  transition: width 0.3s;
+}
+
+.hidden {
+  display: none !important;
+}
+</style>
+</head>
+<body id="artifacts-component-root-html">
+<canvas id="game" width="579" height="696"></canvas>
+<div class="ui">
+  <div id="menuScreen" class="menu">
+    <h1>Flappy Ball</h1>
+    <p style="font-size: 18px; margin-bottom: 30px;">15 уровней с возрастающей сложностью</p>
+    <button id="startBtn">Начать игру</button>
+  </div>
+  
+  <div id="levelScreen" class="menu hidden">
+    <h2 id="levelTitle">Уровень 1</h2>
+    <p id="levelDesc" style="font-size: 16px; margin: 20px; text-align: center; max-width: 400px;">Обучение: Пройдите 5 препятствий</p>
+    <button id="levelStartBtn">Играть</button>
+  </div>
+  
+  <div id="gameoverScreen" class="menu hidden">
+    <h2>Уровень провален</h2>
+    <p id="goMessage" style="font-size: 18px; margin: 20px;">Вы прошли 2 из 5 препятствий</p>
+    <button id="retryBtn">Попробовать снова</button>
+    <button id="menuBtn">В меню</button>
+  </div>
+  
+  <div id="winScreen" class="menu hidden">
+    <h2>Уровень пройден!</h2>
+    <p id="winMessage" style="font-size: 18px; margin: 20px;"></p>
+    <button id="nextBtn">Следующий уровень</button>
+  </div>
+  
+  <div id="completeScreen" class="menu hidden">
+    <h1>🎉 Поздравляем!</h1>
+    <p style="font-size: 20px; margin: 20px;">Вы прошли все 15 уровней!</p>
+    <button id="replayBtn">Играть снова</button>
+  </div>
+  
+  <div id="hud" class="hidden">
+    <div class="level-info">
+      <div id="currentLevel">Уровень 1</div>
+      <div id="objective">Цель: 5 препятствий</div>
+    </div>
+    <div class="progress">
+      <div class="progress-bar" id="progressBar" style="width: 40%;"></div>
+    </div>
+  </div>
+</div>
+
+<script>
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+
+// Prevent context menu and scrolling
+document.addEventListener('contextmenu', e => e.preventDefault());
+document.addEventListener('touchmove', e => e.preventDefault(), { passive: false });
+
+// Resize
+function resize() {
+  canvas.width = window.innerWidth;
+  canvas.height = window.innerHeight;
+}
+window.addEventListener('resize', resize);
+resize();
+
+// Game state
+let ysdk = null;
+let gameState = 'menu'; // menu, level-select, playing, gameover, win, complete
+let currentLevel = 1;
+let player = { x: 80, y: 0, r: 18, vy: 0 };
+let obstacles = [];
+let passedCount = 0;
+let levelTarget = 0;
+
+const GRAVITY = 0.4;
+const JUMP = -8;
+const OBSTACLE_SPEED = 3;
+
+// Level definitions
+const LEVELS = [
+  { num: 1, target: 5, speed: 3, gap: 200, desc: 'Обучение: Пройдите 5 препятствий' },
+  { num: 2, target: 8, speed: 3, gap: 180, desc: 'Пройдите 8 препятствий с узким проходом' },
+  { num: 3, target: 10, speed: 3.5, gap: 180, desc: '10 препятствий, увеличенная скорость' },
+  { num: 4, target: 12, speed: 3.5, gap: 160, desc: '12 препятствий, ещё уже' },
+  { num: 5, target: 15, speed: 4, gap: 160, desc: '15 препятствий, быстрее' },
+  { num: 6, target: 15, speed: 4, gap: 140, desc: 'Узкие проходы, 15 препятствий' },
+  { num: 7, target: 18, speed: 4.5, gap: 140, desc: '18 препятствий, высокая скорость' },
+  { num: 8, target: 20, speed: 4.5, gap: 130, desc: '20 препятствий, очень узко' },
+  { num: 9, target: 20, speed: 5, gap: 130, desc: 'Экстремальная скорость' },
+  { num: 10, target: 25, speed: 5, gap: 120, desc: '25 препятствий, максимальная сложность' },
+  { num: 11, target: 25, speed: 5.5, gap: 120, desc: 'Испытание выносливости' },
+  { num: 12, target: 30, speed: 5.5, gap: 110, desc: '30 препятствий, микро-проходы' },
+  { num: 13, target: 30, speed: 6, gap: 110, desc: 'Мастерский уровень' },
+  { num: 14, target: 35, speed: 6, gap: 100, desc: 'Предпоследнее испытание' },
+  { num: 15, target: 40, speed: 6.5, gap: 100, desc: 'Финальный вызов: 40 препятствий!' }
+];
+
+// UI Elements
+const menuScreen = document.getElementById('menuScreen');
+const levelScreen = document.getElementById('levelScreen');
+const gameoverScreen = document.getElementById('gameoverScreen');
+const winScreen = document.getElementById('winScreen');
+const completeScreen = document.getElementById('completeScreen');
+const hud = document.getElementById('hud');
+
+// Buttons
+document.getElementById('startBtn').onclick = () => showLevelScreen();
+document.getElementById('levelStartBtn').onclick = () => startLevel();
+document.getElementById('retryBtn').onclick = () => startLevel();
+document.getElementById('nextBtn').onclick = () => nextLevel();
+document.getElementById('menuBtn').onclick = () => showMenu();
+document.getElementById('replayBtn').onclick = () => {
+  currentLevel = 1;
+  showLevelScreen();
+};
+
+// Input
+canvas.addEventListener('pointerdown', () => {
+  if (gameState === 'playing') {
+    player.vy = JUMP;
+  }
+});
+
+function showMenu() {
+  gameState = 'menu';
+  menuScreen.classList.remove('hidden');
+  levelScreen.classList.add('hidden');
+  gameoverScreen.classList.add('hidden');
+  winScreen.classList.add('hidden');
+  completeScreen.classList.add('hidden');
+  hud.classList.add('hidden');
+}
+
+function showLevelScreen() {
+  const level = LEVELS[currentLevel - 1];
+  gameState = 'level-select';
+  
+  document.getElementById('levelTitle').textContent = `Уровень ${level.num}`;
+  document.getElementById('levelDesc').textContent = level.desc;
+  
+  menuScreen.classList.add('hidden');
+  levelScreen.classList.remove('hidden');
+  gameoverScreen.classList.add('hidden');
+  winScreen.classList.add('hidden');
+  completeScreen.classList.add('hidden');
+  hud.classList.add('hidden');
+}
+
+function startLevel() {
+  const level = LEVELS[currentLevel - 1];
+  gameState = 'playing';
+  
+  player.y = canvas.height / 2;
+  player.vy = 0;
+  obstacles = [];
+  passedCount = 0;
+  levelTarget = level.target;
+  
+  // Create first obstacle
+  obstacles.push({
+    x: canvas.width + 100,
+    gap: level.gap,
+    y: 150 + Math.random() * (canvas.height - 300),
+    passed: false
+  });
+  
+  document.getElementById('currentLevel').textContent = `Уровень ${level.num}`;
+  document.getElementById('objective').textContent = `Цель: ${level.target} препятствий`;
+  updateProgress();
+  
+  levelScreen.classList.add('hidden');
+  gameoverScreen.classList.add('hidden');
+  winScreen.classList.add('hidden');
+  hud.classList.remove('hidden');
+}
+
+function nextLevel() {
+  currentLevel++;
+  if (currentLevel > LEVELS.length) {
+    gameState = 'complete';
+    winScreen.classList.add('hidden');
+    completeScreen.classList.remove('hidden');
+  } else {
+    showLevelScreen();
+  }
+}
+
+function showGameOver() {
+  gameState = 'gameover';
+  document.getElementById('goMessage').textContent = 
+    `Вы прошли ${passedCount} из ${levelTarget} препятствий`;
+  
+  hud.classList.add('hidden');
+  gameoverScreen.classList.remove('hidden');
+}
+
+function showWin() {
+  gameState = 'win';
+  document.getElementById('winMessage').textContent = 
+    `Отличная работа! Препятствий: ${passedCount}/${levelTarget}`;
+  
+  hud.classList.add('hidden');
+  winScreen.classList.remove('hidden');
+}
+
+function updateProgress() {
+  const percent = (passedCount / levelTarget) * 100;
+  document.getElementById('progressBar').style.width = percent + '%';
+}
+
+function update() {
+  if (gameState !== 'playing') return;
+  
+  const level = LEVELS[currentLevel - 1];
+  
+  // Physics
+  player.vy += GRAVITY;
+  player.y += player.vy;
+  
+  // Bounds
+  if (player.y < player.r) {
+    player.y = player.r;
+    player.vy = 0;
+  }
+  if (player.y > canvas.height - player.r) {
+    showGameOver();
+    return;
+  }
+  
+  // Obstacles
+  for (let i = obstacles.length - 1; i >= 0; i--) {
+    const obs = obstacles[i];
+    obs.x -= level.speed;
+    
+    // Passed check
+    if (!obs.passed && obs.x + 30 < player.x) {
+      obs.passed = true;
+      passedCount++;
+      updateProgress();
+      
+      if (passedCount >= levelTarget) {
+        showWin();
+        return;
+      }
+    }
+    
+    // Collision
+    if (player.x + player.r > obs.x - 15 && 
+        player.x - player.r < obs.x + 15) {
+      if (player.y - player.r < obs.y - obs.gap / 2 || 
+          player.y + player.r > obs.y + obs.gap / 2) {
+        showGameOver();
+        return;
+      }
+    }
+    
+    // Remove off-screen
+    if (obs.x < -50) {
+      obstacles.splice(i, 1);
+    }
+  }
+  
+  // Spawn new obstacles
+  if (obstacles.length === 0 || obstacles[obstacles.length - 1].x < canvas.width - 300) {
+    obstacles.push({
+      x: canvas.width + 100,
+      gap: level.gap,
+      y: 150 + Math.random() * (canvas.height - 300),
+      passed: false
+    });
+  }
+}
+
+function draw() {
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  
+  if (gameState !== 'playing') return;
+  
+  // Player
+  ctx.fillStyle = '#00ff88';
+  ctx.beginPath();
+  ctx.arc(player.x, player.y, player.r, 0, Math.PI * 2);
+  ctx.fill();
+  
+  // Obstacles
+  ctx.fillStyle = '#ff4466';
+  obstacles.forEach(obs => {
+    // Top
+    ctx.fillRect(obs.x - 15, 0, 30, obs.y - obs.gap / 2);
+    // Bottom
+    ctx.fillRect(obs.x - 15, obs.y + obs.gap / 2, 30, canvas.height);
+  });
+}
+
+function loop() {
+  update();
+  draw();
+  requestAnimationFrame(loop);
+}
+
+// Yandex SDK
+if (window.YaGames) {
+  YaGames.init().then(sdk => {
+    ysdk = sdk;
+    if (ysdk.features.LoadingAPI) {
+      ysdk.features.LoadingAPI.ready();
+    }
+  }).catch(() => {
+    console.log('SDK not available');
+  });
+}
+
+loop();
+</script>
+
+</body></html>
